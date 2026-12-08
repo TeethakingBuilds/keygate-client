@@ -15,6 +15,7 @@ import {
   effectFromDiscriminant,
   type AbiArg,
   type Address as Strkey,
+  type BridgeReceiptInfo,
   type Effect,
   type PaymentReceiptInfo,
   type PaymentRemaining,
@@ -54,6 +55,15 @@ export function toScVal(arg: AbiArg): xdr.ScVal {
       return xdr.ScVal.scvBytes(arg.value);
     case 'vec':
       return xdr.ScVal.scvVec(arg.value.map(toScVal));
+    case 'map':
+      // A Soroban struct is a map keyed by field name; the entries keep the
+      // order the caller gave, which is the Rust declaration order.
+      return xdr.ScVal.scvMap(
+        arg.value.map(
+          ([key, value]) =>
+            new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol(key), val: toScVal(value) }),
+        ),
+      );
   }
 }
 
@@ -306,6 +316,26 @@ export function decodePaymentReceipt(
     from: asAddress(field(fields, 'from', context), `${context}.from`),
     to: asAddress(field(fields, 'to', context), `${context}.to`),
     amount: asI128(field(fields, 'amount', context), `${context}.amount`),
+    timestamp: Number(asU64(field(fields, 'timestamp', context), `${context}.timestamp`)),
+  };
+}
+
+/** `BridgeReceipt` in `keygate-payments`. */
+export function decodeBridgeReceipt(
+  scval: xdr.ScVal,
+  context = 'bridge_receipt',
+): BridgeReceiptInfo {
+  const fields = asMap(scval, context);
+  return {
+    reference: asBytes(field(fields, 'reference', context), `${context}.reference`),
+    from: asAddress(field(fields, 'from', context), `${context}.from`),
+    destinationDomain: asU32(
+      field(fields, 'destination_domain', context),
+      `${context}.destination_domain`,
+    ),
+    mintRecipient: asBytes(field(fields, 'mint_recipient', context), `${context}.mint_recipient`),
+    amount: asI128(field(fields, 'amount', context), `${context}.amount`),
+    maxFee: asI128(field(fields, 'max_fee', context), `${context}.max_fee`),
     timestamp: Number(asU64(field(fields, 'timestamp', context), `${context}.timestamp`)),
   };
 }

@@ -30,6 +30,7 @@ import {
 } from '@stellar/stellar-sdk';
 
 import {
+  asAddress,
   asBool,
   asI128,
   asOption,
@@ -37,6 +38,7 @@ import {
   decodeAddresses,
   decodeBreakerConfig,
   decodeBreakerState,
+  decodeBridgeReceipt,
   decodeGrant,
   decodePaymentReceipt,
   decodePaymentRemaining,
@@ -60,6 +62,8 @@ import {
   stringArg,
   type AbiArg,
   type Address,
+  type BridgePayment,
+  type BridgeReceiptInfo,
   type Call,
   type ContractRole,
   type Effect,
@@ -379,6 +383,70 @@ export class KeygateClient {
   async paymentPolicy(account: Address): Promise<SpendingPolicyInfo | null> {
     const value = await this.evaluate(paymentsCalls.policy(account));
     return asOption(value, 'payments.policy', decodeSpendingPolicy);
+  }
+
+  /**
+   * Burns USDC through Circle CCTP V2 with the payer's policy enforced
+   * on-chain in the same call as the burn: allowlist (when on), daily and
+   * monthly limits, quorum approvals above the threshold, the enabled-route
+   * check, and the intent deadline.
+   *
+   * A burn the policy refuses never reaches the ledger: the simulation
+   * rejects it as `SimulationRejectedError` carrying the contract's code
+   * (`BridgeRouteNotAllowed`, `InvalidBridgeAmount`, `DailyLimitExceeded`,
+   * …). Two things the simulation cannot create: the route must already be
+   * enabled for this payer and destination (see `setBridgeRoute`), and the
+   * messenger must already hold a USDC allowance for the burn amount (an
+   * `approve` on the USDC SAC, spender = the messenger — see the demo's
+   * `approveUsdc`).
+   *
+   * `reference` and `deadline` default the way `payPolicy` does: fresh random
+   * bytes and one hour out. The amount must be exact at six decimals, the
+   * fee cap below it, and the finality threshold 2000 or more; the contract
+   * refuses anything else.
+   */
+  async prepareBridge(bridge: BridgePayment): Promise<SendResult> {
+    if (bridge.intent.amount <= 0n) {
+      throw new ConfigurationError(`bridge amount must be positive, got ${bridge.intent.amount}`);
+    }
+    const intent = {
+      ...bridge.intent,
+      reference: bridge.intent.reference ?? newPaymentReference(),
+      deadline: bridge.intent.deadline ?? Math.floor(Date.now() / 1000) + 3_600,
+    };
+    return await this.send(paymentsCalls.bridge(bridge.from, intent, bridge.approvals ?? []));
+  }
+
+  /**
+   * Enables or disables one destination domain for `account`. Enabling needs
+   * the policy's quorum when the threshold is above zero; disabling needs
+   * only the account itself.
+   */
+  async setBridgeRoute(
+    account: Address,
+    destinationDomain: number,
+    enabled: boolean,
+    approvals: readonly Address[] = [],
+  ): Promise<SendResult> {
+    return await this.send(
+      paymentsCalls.setBridgeRoute(account, destinationDomain, enabled, approvals),
+    );
+  }
+
+  /** Whether `account` may bridge to `destinationDomain` (0 Ethereum, 5 Solana, 6 Base). */
+  async bridgeRouteAllowed(account: Address, destinationDomain: number): Promise<boolean> {
+    return await this.read(paymentsCalls.bridgeRouteAllowed(account, destinationDomain), asBool);
+  }
+
+  /** The on-chain receipt for one burn, or `null` when it never landed. */
+  async bridgeReceipt(account: Address, reference: Uint8Array): Promise<BridgeReceiptInfo | null> {
+    const value = await this.evaluate(paymentsCalls.bridgeReceipt(account, reference));
+    return asOption(value, 'payments.bridge_receipt', decodeBridgeReceipt);
+  }
+
+  /** The CCTP TokenMessengerMinter this deployment is bound to. */
+  async cctpAddress(): Promise<Address> {
+    return await this.read(paymentsCalls.cctp(), asAddress);
   }
 
   /** Builds, signs, submits and waits for one call. */

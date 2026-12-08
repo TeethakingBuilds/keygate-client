@@ -13,6 +13,7 @@ import {
   decodeAddresses,
   decodeBreakerConfig,
   decodeBreakerState,
+  decodeBridgeReceipt,
   decodeGrant,
   decodePaymentReceipt,
   decodePaymentRemaining,
@@ -32,6 +33,7 @@ import {
   boolArg,
   bytesArg,
   i128Arg,
+  mapArg,
   stringArg,
   symbolArg,
   u32Arg,
@@ -111,6 +113,19 @@ describe('toScVal', () => {
     expect(() => u64Arg(2n ** 64n)).toThrow(RangeError);
     expect(() => i128Arg(-(2n ** 127n) - 1n)).toThrow(RangeError);
     expect(() => i128Arg(2n ** 127n)).toThrow(RangeError);
+  });
+
+  it('lifts a struct to a symbol-keyed map in field order', () => {
+    const encoded = toScVal(
+      mapArg([
+        ['destination_domain', u32Arg(6)],
+        ['amount', i128Arg(10_000_000n)],
+      ]),
+    );
+    expect(encoded.type).toBe('scvMap');
+    const fields = asMap(overTheWire(encoded), 'intent');
+    expect([...fields.keys()]).toEqual(['destination_domain', 'amount']);
+    expect(asU32(fields.get('destination_domain') as xdr.ScVal, 'domain')).toBe(6);
   });
 });
 
@@ -433,6 +448,31 @@ describe('payments decoding', () => {
       amount: 10_000_000n,
       timestamp: 1_795_630_238,
     });
+  });
+
+  it('decodes a BridgeReceipt struct field by field', () => {
+    const mintRecipient = new Uint8Array(32).fill(3);
+    const receipt = mapOf(
+      entry('reference', toScVal(bytesArg(reference))),
+      entry('from', addr(ACCOUNT)),
+      entry('destination_domain', sml(6)),
+      entry('mint_recipient', toScVal(bytesArg(mintRecipient))),
+      entry('amount', big(10_000_000n)),
+      entry('max_fee', big(524_720n)),
+      entry('timestamp', u(1_795_630_238n)),
+    );
+    expect(decodeBridgeReceipt(overTheWire(receipt))).toEqual({
+      reference,
+      from: ACCOUNT,
+      destinationDomain: 6,
+      mintRecipient,
+      amount: 10_000_000n,
+      maxFee: 524_720n,
+      timestamp: 1_795_630_238,
+    });
+    expect(() =>
+      decodeBridgeReceipt(mapOf(entry('reference', toScVal(bytesArg(reference))))),
+    ).toThrow(/missing field 'from'/);
   });
 
   it('decodes a remaining pair as (daily, monthly)', () => {
