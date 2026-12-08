@@ -9,9 +9,11 @@
  */
 import {
   addressArg,
+  boolArg,
   bytesArg,
   effectArg,
   i128Arg,
+  mapArg,
   stringArg,
   symbolArg,
   tripleArgs,
@@ -20,6 +22,7 @@ import {
   vecArg,
   type AbiArg,
   type Address,
+  type BridgeIntent,
   type Call,
   type Effect,
   type Triple,
@@ -236,9 +239,82 @@ export const paymentsCalls = {
 
   /** The spending policy for one account, or `null` when none is set. */
   policy: (account: Address): Call => payments('policy', [addressArg(account)]),
+
+  /**
+   * Builds the `bridge` invocation: the USDC burn and the policy check happen
+   * in the same call, so a refusal is atomic — no value moves.
+   *
+   * The intent is a Soroban struct, encoded as a symbol-keyed map in the
+   * contract's field order. `amount` must be exact at six decimals and
+   * `max_fee` strictly below it; `min_finality_threshold` must be 2000 or
+   * more (Standard Transfer only). The contract also requires the route to
+   * be enabled for this payer and destination — see `setBridgeRoute` — and a
+   * USDC allowance for the messenger, which this call does not create.
+   */
+  bridge: (from: Address, intent: BridgeIntent, approvals: readonly Address[] = []): Call => {
+    requireBytes32(intent.mintRecipient, 'mint recipient');
+    requireBytes32(intent.destinationCaller, 'destination caller');
+    requireBytes32(intent.reference, 'bridge reference');
+    if (intent.deadline === undefined) {
+      throw new RangeError('bridge deadline is required (unix seconds)');
+    }
+    return payments('bridge', [
+      addressArg(from),
+      mapArg([
+        ['destination_domain', u32Arg(intent.destinationDomain)],
+        ['mint_recipient', bytesArg(intent.mintRecipient)],
+        ['destination_caller', bytesArg(intent.destinationCaller)],
+        ['amount', i128Arg(intent.amount)],
+        ['max_fee', i128Arg(intent.maxFee)],
+        ['min_finality_threshold', u32Arg(intent.minFinalityThreshold)],
+        ['reference', bytesArg(intent.reference)],
+        ['deadline', u64Arg(BigInt(intent.deadline))],
+      ]),
+      vecArg(approvals.map(addressArg)),
+    ]);
+  },
+
+  /**
+   * Enables or disables one destination domain for `account`. Enabling needs
+   * the policy's quorum when the threshold is above zero; disabling needs
+   * only the account itself. The account must already have a policy.
+   */
+  setBridgeRoute: (
+    account: Address,
+    destinationDomain: number,
+    enabled: boolean,
+    approvals: readonly Address[] = [],
+  ): Call =>
+    payments('set_bridge_route', [
+      addressArg(account),
+      u32Arg(destinationDomain),
+      boolArg(enabled),
+      vecArg(approvals.map(addressArg)),
+    ]),
+
+  /** Whether `account` may bridge to `destinationDomain` (0 Ethereum, 5 Solana, 6 Base). */
+  bridgeRouteAllowed: (account: Address, destinationDomain: number): Call =>
+    payments('bridge_route_allowed', [addressArg(account), u32Arg(destinationDomain)]),
+
+  /** The on-chain receipt for one burn, or `null` when it never landed. */
+  bridgeReceipt: (account: Address, reference: Uint8Array): Call => {
+    requireBytes32(reference, 'bridge reference');
+    return payments('bridge_receipt', [addressArg(account), bytesArg(reference)]);
+  },
+
+  /** The CCTP TokenMessengerMinter this deployment is bound to. */
+  cctp: (): Call => payments('cctp'),
 };
 
 /** Escape hatch for a contract function this module does not wrap yet. */
 export function rawCall(role: Call['role'], func: string, args: readonly AbiArg[] = []): Call {
   return { role, func, args };
+}
+
+function requireBytes32(value: Uint8Array | undefined, label: string): asserts value is Uint8Array {
+  if (value === undefined || value.length !== 32) {
+    throw new RangeError(
+      `${label} must be exactly 32 bytes, got ${value === undefined ? 'nothing' : value.length}`,
+    );
+  }
 }

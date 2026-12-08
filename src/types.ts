@@ -40,7 +40,14 @@ export type AbiArg =
   | { readonly kind: 'i128'; readonly value: bigint }
   | { readonly kind: 'bool'; readonly value: boolean }
   | { readonly kind: 'bytes'; readonly value: Uint8Array }
-  | { readonly kind: 'vec'; readonly value: readonly AbiArg[] };
+  | { readonly kind: 'vec'; readonly value: readonly AbiArg[] }
+  /**
+   * A Soroban struct, encoded as a symbol-keyed map in field order.
+   *
+   * Soroban structs are maps, not tuples: the keys are the Rust field names,
+   * so the order here is documentation — the contract reads by name.
+   */
+  | { readonly kind: 'map'; readonly value: readonly (readonly [string, AbiArg])[] };
 
 /** One contract entry point plus its arguments, ready to encode and send. */
 export interface Call {
@@ -152,6 +159,10 @@ export function vecArg(values: readonly AbiArg[]): AbiArg {
   return { kind: 'vec', value: values };
 }
 
+export function mapArg(entries: readonly (readonly [string, AbiArg])[]): AbiArg {
+  return { kind: 'map', value: entries };
+}
+
 export function tripleArgs(triple: Triple): readonly AbiArg[] {
   return [stringArg(triple.resource), stringArg(triple.action)];
 }
@@ -210,4 +221,56 @@ export interface SpendingPolicyInfo {
   readonly approvers: readonly Address[];
   readonly approvalThreshold: number;
   readonly allowlistOnly: boolean;
+}
+
+/** `BridgeIntent` in `keygate-payments`: one guarded CCTP burn. */
+export interface BridgeIntent {
+  /** Circle's destination domain: Ethereum 0, Solana 5, Base 6. */
+  readonly destinationDomain: number;
+  /** 32 bytes: the destination-chain address, left-padded with zeros. */
+  readonly mintRecipient: Uint8Array;
+  /** 32 bytes: who may submit the mint on the destination chain. */
+  readonly destinationCaller: Uint8Array;
+  /**
+   * Stroops (1e-7 USDC). Must be positive and exact at six decimals — that is,
+   * divisible by 10 — because CCTP burns whole 6-decimal units and the
+   * contract rejects the seventh decimal rather than rounding it.
+   */
+  readonly amount: bigint;
+  /**
+   * Stroops; the highest fee the caller accepts. Must be at least 0 and
+   * strictly less than `amount`. It is a cap, not a charge: a manual mint
+   * pays the route's minimum fee, which the Iris quote reports.
+   */
+  readonly maxFee: bigint;
+  /** Standard Transfer only: 2000 or more. Fast Transfer is not supported. */
+  readonly minFinalityThreshold: number;
+  /** 32 bytes, unique per payer. Fresh random bytes when omitted. */
+  readonly reference?: Uint8Array | undefined;
+  /** Unix seconds. One hour out when omitted; the contract allows at most 7 days out. */
+  readonly deadline?: number | undefined;
+}
+
+/** One guarded CCTP burn through `keygate-payments`. */
+export interface BridgePayment {
+  readonly from: Address;
+  readonly intent: BridgeIntent;
+  /**
+   * Co-signers, only when the amount is above the policy's approval threshold.
+   * Each one must authorise the call; this client signs only for its own
+   * signer, so above-threshold burns need the approvers' signatures attached
+   * through another path.
+   */
+  readonly approvals?: readonly Address[] | undefined;
+}
+
+/** `BridgeReceipt` in `keygate-payments`: the on-chain proof a burn landed. */
+export interface BridgeReceiptInfo {
+  readonly reference: Uint8Array;
+  readonly from: Address;
+  readonly destinationDomain: number;
+  readonly mintRecipient: Uint8Array;
+  readonly amount: bigint;
+  readonly maxFee: bigint;
+  readonly timestamp: Timestamp;
 }

@@ -216,4 +216,87 @@ describe('paymentsCalls', () => {
     expect(paymentsCalls.isAllowed(ACCOUNT, OTHER).func).toBe('is_allowed');
     expect(paymentsCalls.policy(ACCOUNT).func).toBe('policy');
   });
+
+  it('builds bridge with the intent as a struct map in contract field order', () => {
+    const mintRecipient = new Uint8Array(32).fill(1);
+    const destinationCaller = new Uint8Array(32).fill(2);
+    const call = paymentsCalls.bridge(ACCOUNT, {
+      destinationDomain: 6,
+      mintRecipient,
+      destinationCaller,
+      amount: 10_000_000n,
+      maxFee: 524_720n,
+      minFinalityThreshold: 2_000,
+      reference,
+      deadline: 1_800_000_000,
+    });
+    expect(call.role).toBe('payments');
+    expect(call.func).toBe('bridge');
+    expect(kinds(call.args)).toEqual(['address', 'map', 'vec']);
+    expect(call.args[1]).toEqual({
+      kind: 'map',
+      value: [
+        ['destination_domain', { kind: 'u32', value: 6 }],
+        ['mint_recipient', { kind: 'bytes', value: mintRecipient }],
+        ['destination_caller', { kind: 'bytes', value: destinationCaller }],
+        ['amount', { kind: 'i128', value: 10_000_000n }],
+        ['max_fee', { kind: 'i128', value: 524_720n }],
+        ['min_finality_threshold', { kind: 'u32', value: 2_000 }],
+        ['reference', { kind: 'bytes', value: reference }],
+        ['deadline', { kind: 'u64', value: 1_800_000_000n }],
+      ],
+    });
+    expect(call.args[2]).toEqual({ kind: 'vec', value: [] });
+  });
+
+  it('refuses a bridge intent whose 32-byte fields are short or missing', () => {
+    const intent = {
+      destinationDomain: 6,
+      mintRecipient: new Uint8Array(32).fill(1),
+      destinationCaller: new Uint8Array(32).fill(2),
+      amount: 10_000_000n,
+      maxFee: 524_720n,
+      minFinalityThreshold: 2_000,
+      reference,
+      deadline: 1_800_000_000,
+    };
+    expect(() =>
+      paymentsCalls.bridge(ACCOUNT, { ...intent, mintRecipient: new Uint8Array(31) }),
+    ).toThrow(/mint recipient must be exactly 32 bytes/);
+    expect(() =>
+      paymentsCalls.bridge(ACCOUNT, { ...intent, destinationCaller: new Uint8Array(20) }),
+    ).toThrow(/destination caller must be exactly 32 bytes/);
+    expect(() => paymentsCalls.bridge(ACCOUNT, { ...intent, reference: undefined })).toThrow(
+      /bridge reference must be exactly 32 bytes/,
+    );
+    expect(() => paymentsCalls.bridge(ACCOUNT, { ...intent, deadline: undefined })).toThrow(
+      /bridge deadline is required/,
+    );
+  });
+
+  it('names the bridge read and route entry points', () => {
+    expect(paymentsCalls.setBridgeRoute(ACCOUNT, 6, true)).toEqual({
+      role: 'payments',
+      func: 'set_bridge_route',
+      args: [
+        { kind: 'address', value: ACCOUNT },
+        { kind: 'u32', value: 6 },
+        { kind: 'bool', value: true },
+        { kind: 'vec', value: [] },
+      ],
+    });
+    expect(paymentsCalls.bridgeRouteAllowed(ACCOUNT, 6)).toEqual({
+      role: 'payments',
+      func: 'bridge_route_allowed',
+      args: [
+        { kind: 'address', value: ACCOUNT },
+        { kind: 'u32', value: 6 },
+      ],
+    });
+    expect(paymentsCalls.bridgeReceipt(ACCOUNT, reference).func).toBe('bridge_receipt');
+    expect(() => paymentsCalls.bridgeReceipt(ACCOUNT, new Uint8Array(31))).toThrow(
+      /exactly 32 bytes/,
+    );
+    expect(paymentsCalls.cctp()).toEqual({ role: 'payments', func: 'cctp', args: [] });
+  });
 });

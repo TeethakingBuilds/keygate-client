@@ -8,7 +8,7 @@ import {
 } from '@stellar/stellar-sdk';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { asBool, asU32, asVec, toScVal } from '../src/abi.js';
+import { asBool, asMap, asU32, asVec, toScVal } from '../src/abi.js';
 import { KeygateClient, type ContractAddresses } from '../src/client.js';
 import {
   ConfigurationError,
@@ -1110,5 +1110,160 @@ describe('payPolicy', () => {
       approvalThreshold: 0,
       allowlistOnly: false,
     });
+  });
+});
+
+describe('prepareBridge', () => {
+  const reference = new Uint8Array(32).fill(13);
+  const deadline = 1_800_000_000;
+  const mintRecipient = new Uint8Array(32).fill(1);
+  const destinationCaller = new Uint8Array(32).fill(2);
+
+  /** Builds a struct the way the payments contract returns it. */
+  function scMap(entries: [string, xdr.ScVal][]): xdr.ScVal {
+    return xdr.ScVal.scvMap(
+      entries.map(([key, val]) => new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol(key), val })),
+    );
+  }
+
+  function bridgeReceiptMap(): xdr.ScVal {
+    return scMap([
+      ['reference', toScVal(bytesArg(reference))],
+      ['from', toScVal(addressArg(HOLDER.publicKey()))],
+      ['destination_domain', toScVal({ kind: 'u32', value: 6 })],
+      ['mint_recipient', toScVal(bytesArg(mintRecipient))],
+      ['amount', toScVal(i128Arg(10_000_000n))],
+      ['max_fee', toScVal(i128Arg(524_720n))],
+      ['timestamp', toScVal(u64Arg(1_795_630_238n))],
+    ]);
+  }
+
+  function intent() {
+    return {
+      destinationDomain: 6,
+      mintRecipient,
+      destinationCaller,
+      amount: 10_000_000n,
+      maxFee: 524_720n,
+      minFinalityThreshold: 2_000,
+      reference,
+      deadline,
+    };
+  }
+
+  it('submits a bridge invocation to the payments contract', async () => {
+    const host = new FakeHost();
+    host.simulation = { retval: bridgeReceiptMap() };
+
+    const result = await clientFor(host).prepareBridge({
+      from: HOLDER.publicKey(),
+      intent: intent(),
+    });
+
+    expect(result.hash).toBe(TX_HASH);
+    expect(result.ledger).toBe(4_999);
+    const call = invoked(host.submitted[0] as Transaction);
+    expect(call.functionName).toBe('bridge');
+    expect(call.contract).toBe(new Address(PAYMENTS).toScAddress().toXDR('hex'));
+    expect(call.args[0]?.type).toBe('scvAddress');
+    expect(scValToNative(call.args[0] as xdr.ScVal)).toBe(HOLDER.publicKey());
+    // The intent arrives as one struct map, keyed by the Rust field names.
+    expect(call.args[1]?.type).toBe('scvMap');
+    const fields = asMap(call.args[1] as xdr.ScVal, 'intent');
+    expect(scValToNative(fields.get('destination_domain') as xdr.ScVal)).toBe(6);
+    expect(scValToNative(fields.get('mint_recipient') as xdr.ScVal)).toEqual(mintRecipient);
+    expect(scValToNative(fields.get('amount') as xdr.ScVal)).toBe(10_000_000n);
+    expect(scValToNative(fields.get('max_fee') as xdr.ScVal)).toBe(524_720n);
+    expect(scValToNative(fields.get('min_finality_threshold') as xdr.ScVal)).toBe(2_000);
+    expect(scValToNative(fields.get('reference') as xdr.ScVal)).toEqual(reference);
+    expect(call.args[2]?.type).toBe('scvVec');
+    expect(scValToNative(call.args[2] as xdr.ScVal)).toEqual([]);
+  });
+
+  it('generates a fresh 32-byte reference and an hour-out deadline by default', async () => {
+    const host = new FakeHost();
+    const before = Math.floor(Date.now() / 1000);
+
+    await clientFor(host).prepareBridge({
+      from: HOLDER.publicKey(),
+      intent: { ...intent(), reference: undefined, deadline: undefined },
+    });
+
+    const call = invoked(host.submitted[0] as Transaction);
+    const fields = asMap(call.args[1] as xdr.ScVal, 'intent');
+    const generated = scValToNative(fields.get('reference') as xdr.ScVal) as Uint8Array;
+    expect(generated).toBeInstanceOf(Uint8Array);
+    expect(generated.length).toBe(32);
+    expect(generated).not.toEqual(reference);
+    const generatedDeadline = scValToNative(fields.get('deadline') as xdr.ScVal) as bigint;
+    expect(generatedDeadline).toBeGreaterThanOrEqual(BigInt(before + 3_600));
+    expect(generatedDeadline).toBeLessThanOrEqual(BigInt(Math.floor(Date.now() / 1000) + 3_600));
+  });
+
+  it('refuses a burn that cannot be valid before it reaches the node', async () => {
+    const host = new FakeHost();
+    await expect(
+      clientFor(host).prepareBridge({
+        from: HOLDER.publicKey(),
+        intent: { ...intent(), amount: 0n },
+      }),
+    ).rejects.toBeInstanceOf(ConfigurationError);
+    expect(host.submitted).toEqual([]);
+  });
+
+  it('says so when no payments contract is configured', async () => {
+    const host = new FakeHost();
+    const coreOnly = new KeygateClient({
+      host,
+      contracts: { core: CORE },
+      networkPassphrase: PASSPHRASE,
+      signer: keypairSigner(HOLDER),
+      pollIntervalMs: 0,
+    });
+    await expect(
+      coreOnly.prepareBridge({ from: HOLDER.publicKey(), intent: intent() }),
+    ).rejects.toThrow(/no payments contract configured/);
+  });
+
+  it('turns a route refusal into the named contract error', async () => {
+    const host = new FakeHost();
+    host.simulation = {
+      error: 'HostError: Error(Contract, #6)',
+      retval: undefined,
+      sorobanData: undefined,
+    };
+
+    const error = await clientFor(host)
+      .prepareBridge({ from: HOLDER.publicKey(), intent: intent() })
+      .catch((thrown: unknown) => thrown);
+
+    expect(error).toBeInstanceOf(SimulationRejectedError);
+    expect((error as SimulationRejectedError).code).toBe(6);
+    expect((error as SimulationRejectedError).role).toBe('payments');
+    expect((error as SimulationRejectedError).func).toBe('bridge');
+    expect((error as Error).message).toContain('BridgeRouteNotAllowed');
+    expect(host.submitted).toEqual([]);
+  });
+
+  it('reads bridge receipt, route and messenger back', async () => {
+    const host = new FakeHost();
+    host.simulation = { retval: bridgeReceiptMap() };
+    await expect(clientFor(host).bridgeReceipt(HOLDER.publicKey(), reference)).resolves.toEqual({
+      reference,
+      from: HOLDER.publicKey(),
+      destinationDomain: 6,
+      mintRecipient,
+      amount: 10_000_000n,
+      maxFee: 524_720n,
+      timestamp: 1_795_630_238,
+    });
+    host.simulation = { retval: xdr.ScVal.scvLedgerKeyContractInstance() };
+    await expect(clientFor(host).bridgeReceipt(HOLDER.publicKey(), reference)).resolves.toBeNull();
+
+    host.simulation = { retval: xdr.ScVal.scvBool(false) };
+    await expect(clientFor(host).bridgeRouteAllowed(HOLDER.publicKey(), 6)).resolves.toBe(false);
+
+    host.simulation = { retval: toScVal(addressArg(PAYMENTS)) };
+    await expect(clientFor(host).cctpAddress()).resolves.toBe(PAYMENTS);
   });
 });
